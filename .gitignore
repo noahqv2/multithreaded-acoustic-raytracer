@@ -1,3 +1,9 @@
+# Project specific files
+input_config.json
+ir_output.json
+room_geometry.json
+visualisation_data.json
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]
@@ -260,7 +266,6 @@ rustc-ice-*.txt
 *.mp3
 *.flac
 *.ogg
-*.json
 
 
 rust_service/target/

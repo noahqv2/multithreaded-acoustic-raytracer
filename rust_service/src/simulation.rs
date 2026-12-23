@@ -7,6 +7,9 @@ use serde::Deserialize;
 
 use crate::geometry;
 use crate::geometry::{Ray, Triangle};
+use crate::materials::{Bands, BAND_COUNT};
+
+const SPEED_OF_SOUND: f32 = 343.0;
 
 #[derive(Deserialize)]
 pub struct SimulationConfig {
@@ -16,7 +19,25 @@ pub struct SimulationConfig {
     pub mic_position: Vec3,
     pub rays_to_cast: u32,
     pub speaker_position: Vec3,
-    pub wall_material: Option<String>,
+    pub wall_material: String,
+}
+
+// One arrival of a ray at the microphone.
+pub struct Hit {
+    pub delay: f32,
+    pub pressures: Bands,
+    pub direction: Vec3,
+}
+
+// Energy loss per reflection: pressure scales with sqrt(1 - absorption)
+fn reflect_pressures(pressures: &mut Bands, absorption: &Bands) {
+    for (pressure, alpha) in pressures.iter_mut().zip(absorption) {
+        *pressure *= (1.0 - alpha).sqrt();
+    }
+}
+
+fn is_inaudible(pressures: &Bands, min_pressure: f32) -> bool {
+    pressures.iter().all(|pressure| *pressure < min_pressure)
 }
 
 
@@ -38,15 +59,13 @@ fn generate_initial_ray(config: &SimulationConfig) -> Ray {
 
 fn simulate_single_ray(
     initial_ray: Ray,
-    triangles: &Vec<Triangle>,
+    triangles: &[Triangle],
     config: &SimulationConfig,
-    ray_hits: &mut Vec<(f32, f32)>
+    hits: &mut Vec<Hit>
 ) {
-    ray_hits.clear();
-
     let mut current_ray = initial_ray;
     let mut total_distance = 0.0;
-    let mut current_pressure = 1.0;
+    let mut pressures = [1.0; BAND_COUNT];
 
     for _bounce in 0..config.max_bounces {
         if let Some((bounced_ray, absorption)) = cast_ray(&current_ray, triangles) {
@@ -61,16 +80,19 @@ fn simulate_single_ray(
                 let total_distance_at_hit = total_distance + distance_to_mic;
 
                 if total_distance_at_hit > 0.001 {
-                    // delay = distance / speed of sound (343 m/s)
-                    ray_hits.push((total_distance_at_hit / 343.0, current_pressure));
+                    hits.push(Hit {
+                        delay: total_distance_at_hit / SPEED_OF_SOUND,
+                        pressures,
+                        // Where the sound comes from: mic -> last reflection (or speaker)
+                        direction: (start_point - config.mic_position).normalize_or_zero(),
+                    });
                 }
             }
 
             total_distance += start_point.distance(end_point);
-            // Energy loss per reflection: pressure scales with sqrt(1 - absorption)
-            current_pressure *= (1.0 - absorption).sqrt();
+            reflect_pressures(&mut pressures, &absorption);
 
-            if current_pressure < config.min_pressure {
+            if is_inaudible(&pressures, config.min_pressure) {
                 break;
             }
 
@@ -82,88 +104,30 @@ fn simulate_single_ray(
 }
 
 
-pub fn run_simulation_single(
-    config: &SimulationConfig,
-    triangles: &Vec<Triangle>
-) -> (Vec<f32>, Vec<f32>) {
-    let mut delays_singular = Vec::with_capacity(100_000);
-    let mut pressures_singular = Vec::with_capacity(100_000);
-    let mut temp_ray_buffer = Vec::with_capacity(100);
-
-    for _ in 0..config.rays_to_cast {
-        let current_ray = generate_initial_ray(config);
-
-        simulate_single_ray(
-            current_ray,
-            triangles,
-            config,
-            &mut temp_ray_buffer
-        );
-
-        for (delay, pressure) in &temp_ray_buffer {
-            delays_singular.push(*delay);
-            pressures_singular.push(*pressure);
-        }
-    }
-
-    (delays_singular, pressures_singular)
-}
-
-
-// Runs the simulation in parallel (one ray per Rayon thread).
+// Runs the simulation in parallel; Rayon distributes the rays across all cores.
 pub fn run_simulation_parallel(
     config: &SimulationConfig,
-    triangles: &Vec<Triangle>
-) -> (Vec<f32>, Vec<f32>) {
-    println!("starting execution");
-
-    let (delays_par, pressures_par, _) = (0..config.rays_to_cast)
+    triangles: &[Triangle]
+) -> Vec<Hit> {
+    (0..config.rays_to_cast)
         .into_par_iter()
-        .fold(
-            || {
-                let local_delays = Vec::with_capacity(100_000);
-                let local_pressures = Vec::with_capacity(100_000);
-                let temp_ray_buffer = Vec::with_capacity(100);
-
-                (local_delays, local_pressures, temp_ray_buffer)
-            },
-            |mut thread_buckets, _| {
-                let fresh_ray = generate_initial_ray(config);
-
-                simulate_single_ray(
-                    fresh_ray,
-                    triangles,
-                    config,
-                    &mut thread_buckets.2
-                );
-
-                for (delay, pressure) in &thread_buckets.2 {
-                    thread_buckets.0.push(*delay);
-                    thread_buckets.1.push(*pressure);
-                }
-
-                thread_buckets
-            }
-        )
-        .reduce(
-            || (Vec::new(), Vec::new(), Vec::new()),
-            |mut a, mut b| {
-                a.0.append(&mut b.0);
-                a.1.append(&mut b.1);
-                a
-            }
-        );
-
-    (delays_par, pressures_par)
+        .fold(Vec::new, |mut hits, _| {
+            simulate_single_ray(generate_initial_ray(config), triangles, config, &mut hits);
+            hits
+        })
+        .reduce(Vec::new, |mut a, mut b| {
+            a.append(&mut b);
+            a
+        })
 }
 
 
 // Returns the nearest triangle hit and its absorption, or None if no hit.
 fn cast_ray(
     ray: &Ray,
-    triangles: &Vec<Triangle>
-) -> Option<(Ray, f32)> {
-    let mut closest_bounced_ray: Option<(Ray, f32)> = None;
+    triangles: &[Triangle]
+) -> Option<(Ray, Bands)> {
+    let mut closest_bounced_ray: Option<(Ray, Bands)> = None;
     let mut shortest_distance = f32::MAX;
 
     for triangle in triangles {
@@ -184,7 +148,7 @@ fn cast_ray(
 // Simulates a single ray and records its path points (for visualization only).
 pub fn simulate_single_ray_visualisation(
     initial_ray: Ray,
-    triangles: &Vec<Triangle>,
+    triangles: &[Triangle],
     config: &SimulationConfig,
     path_buffer: &mut Vec<Vec3>
 ) {
@@ -192,13 +156,13 @@ pub fn simulate_single_ray_visualisation(
     path_buffer.push(initial_ray.origin);
 
     let mut current_ray = initial_ray;
-    let mut current_pressure = 1.0;
+    let mut pressures = [1.0; BAND_COUNT];
 
     for _bounce in 0..config.max_bounces {
         if let Some((bounced_ray, absorption)) = cast_ray(&current_ray, triangles) {
             path_buffer.push(bounced_ray.origin);
-            current_pressure *= (1.0 - absorption).sqrt();
-            if current_pressure < config.min_pressure {
+            reflect_pressures(&mut pressures, &absorption);
+            if is_inaudible(&pressures, config.min_pressure) {
                 break;
             }
             current_ray = bounced_ray;
@@ -212,7 +176,7 @@ pub fn simulate_single_ray_visualisation(
 pub fn run_simulation_visualizer(
     rays_to_trace: u32,
     config: &SimulationConfig,
-    triangles: &Vec<Triangle>
+    triangles: &[Triangle]
 ) -> Vec<Vec<Vec3>> {
     let mut all_paths = Vec::with_capacity(rays_to_trace as usize);
     let mut temp_path = Vec::with_capacity(config.max_bounces as usize + 1);
@@ -231,4 +195,59 @@ pub fn run_simulation_visualizer(
     }
 
     all_paths
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ABSORPTION: Bands = [0.0, 0.19, 0.36, 0.51, 0.64, 1.0];
+
+    // Two parallel walls at x = 0 and x = 10, large enough to act as endless planes.
+    fn corridor() -> Vec<Triangle> {
+        [0.0, 10.0]
+            .map(|x| Triangle {
+                v0: Vec3::new(x, -100.0, -100.0),
+                v1: Vec3::new(x, 300.0, -100.0),
+                v2: Vec3::new(x, -100.0, 300.0),
+                absorption: ABSORPTION,
+            })
+            .into()
+    }
+
+    fn trace(max_bounces: u32) -> Vec<Hit> {
+        let config = SimulationConfig {
+            max_bounces,
+            min_pressure: 0.001,
+            mic_radius: 0.5,
+            mic_position: Vec3::new(8.0, 0.0, 0.0),
+            rays_to_cast: 1,
+            speaker_position: Vec3::new(2.0, 0.0, 0.0),
+            wall_material: String::from("unused"),
+        };
+        let ray = Ray { origin: config.speaker_position, direction: Vec3::X };
+        let mut hits = Vec::new();
+        simulate_single_ray(ray, &corridor(), &config, &mut hits);
+        hits
+    }
+
+    #[test]
+    fn direct_sound_is_unattenuated_and_comes_from_the_speaker() {
+        let hits = trace(1);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].pressures, [1.0; BAND_COUNT]);
+        assert_eq!(hits[0].direction, Vec3::NEG_X);
+        assert!((hits[0].delay - 6.0 / SPEED_OF_SOUND).abs() < 1e-6);
+    }
+
+    #[test]
+    fn each_reflection_damps_every_band_once() {
+        let hits = trace(2);
+        let expected = [1.0, 0.9, 0.8, 0.7, 0.6, 0.0];
+        for (pressure, expected) in hits[1].pressures.iter().zip(expected) {
+            assert!((pressure - expected).abs() < 1e-6);
+        }
+        assert_eq!(hits[1].direction, Vec3::X);
+    }
 }
