@@ -1,13 +1,22 @@
 [project]
 name = "python-service"
 version = "0.1.0"
-description = "Add your description here"
-readme = "README.md"
+description = "Orchestration and audio processing for the acoustic ray tracer"
 requires-python = ">=3.14"
 dependencies = [
-    "matplotlib>=3.10.9",
+    "h5py>=3.16.0",
     "numpy>=2.4.4",
     "plotly>=6.8.0",
     "scipy>=1.17.1",
     "soundfile>=0.13.1",
 ]
+
+[project.scripts]
+python-service = "python_service.main:main"
+
+[dependency-groups]
+dev = ["pytest>=9"]
+
+[build-system]
+requires = ["uv_build>=0.8,<1"]
+build-backend = "uv_build"

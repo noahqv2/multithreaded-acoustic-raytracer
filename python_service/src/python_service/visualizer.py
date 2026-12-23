@@ -3,6 +3,8 @@ import plotly.graph_objects as go
 import numpy as np
 from pathlib import Path
 
+from python_service.paths import RUST_SERVICE_DIR
+
 
 def _draw_room_walls(fig: go.Figure, geometry_path: Path) -> None:
     """Zeichnet die Raumwände aus room_geometry.json als Drahtgitter."""
@@ -98,6 +100,4 @@ def render_debug_paths_3d(file_path):
 
 
 if __name__ == "__main__":
-    script_dir = Path(__file__).resolve().parent
-    target_file = script_dir.parent / "rust_service" / "visualisation_data.json"
-    render_debug_paths_3d(target_file)
+    render_debug_paths_3d(RUST_SERVICE_DIR / "visualisation_data.json")

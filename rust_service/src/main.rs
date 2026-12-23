@@ -1,10 +1,12 @@
 mod geometry;
+mod materials;
 mod simulation;
 mod export;
 
 use clap::Parser;
 
 use geometry::Triangle;
+use materials::{Bands, MaterialLibrary};
 
 
 use glam::Vec3;
@@ -31,7 +33,7 @@ struct Cli {
 fn add_rect_as_two_triangles(
     triangles: &mut Vec<Triangle>,
     a: Vec3, b: Vec3, c: Vec3, d: Vec3,
-    absorption: f32,
+    absorption: Bands,
 ) {
     triangles.push(Triangle { v0: a, v1: b, v2: c, absorption });
     triangles.push(Triangle { v0: a, v1: c, v2: d, absorption });
@@ -44,24 +46,11 @@ struct TriangleData {
     v0: Vec3,
     v1: Vec3,
     v2: Vec3,
-    absorption: f32,
 }
 
 #[derive(Deserialize)]
 struct RoomGeometryFile {
     triangles: Vec<TriangleData>,
-}
-
-
-fn material_absorption(material: Option<&str>) -> f32 {
-    match material {
-        Some("concrete") => 0.033,
-        Some("carpet")   => 0.425,
-        Some("drywall")  => 0.150,
-        Some("glass")    => 0.026,
-        Some("foam")     => 0.650,
-        _                => 0.200,
-    }
 }
 
 
@@ -76,10 +65,17 @@ fn main() {
     let test_config: SimulationConfig = serde_json::from_str(&config_text)
         .expect("Could not parse simulation config (Is the JSON formatted correctly?)");
 
+    let materials = MaterialLibrary::load();
+    let absorption = match materials.absorption(&test_config.wall_material) {
+        Ok(absorption) => absorption,
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::exit(1);
+        }
+    };
 
-
-    // Raum-Geometrie laden: room_geometry.json (OBJ-Import via Python) wenn vorhanden,
-    // sonst eingebauter 10x10x10m Würfel mit Material-basierter Absorption.
+    // Room geometry: room_geometry.json (OBJ import via Python) if present,
+    // otherwise a built-in 10x10x10m box.
     let room: Vec<Triangle> = if Path::new("room_geometry.json").exists() {
         println!("Loading room geometry from room_geometry.json ...");
         let text = fs::read_to_string("room_geometry.json")
@@ -89,11 +85,10 @@ fn main() {
         println!("Loaded {} triangles from OBJ file.", geom.triangles.len());
         geom.triangles
             .into_iter()
-            .map(|t| Triangle { v0: t.v0, v1: t.v1, v2: t.v2, absorption: t.absorption })
+            .map(|t| Triangle { v0: t.v0, v1: t.v1, v2: t.v2, absorption })
             .collect()
     } else {
         println!("No room_geometry.json – using built-in 10x10x10m box.");
-        let absorption = material_absorption(test_config.wall_material.as_deref());
         let width = 10.0_f32;
         let depth = 10.0_f32;
         let height = 10.0_f32;
@@ -118,14 +113,13 @@ fn main() {
 
     let start_parallel = Instant::now();
 
- 
-    let (delays_par, pressures_par) =
+    let hits =
         simulation::run_simulation_parallel(&test_config, &room);
 
     let duration_parallel = start_parallel.elapsed().as_secs_f32();
     println!("Simulation run time: {} s", duration_parallel);
 
-    export::export_results(delays_par, pressures_par, &test_config);
+    export::export_results(&hits, materials.center_freqs, &test_config);
 
     let rays_to_visualize =
         simulation::run_simulation_visualizer(1, &test_config, &room);

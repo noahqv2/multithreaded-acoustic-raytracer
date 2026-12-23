@@ -10,53 +10,85 @@ By decoupling the physics simulation from the audio processing, the system utili
 ## Architecture
 
 ### 1. Physics Engine (Rust)
-- **Core Simulation:** Simulates millions of sound rays using Monte Carlo integration.
-- **Multithreading:** Utilizes **Rayon** for lock-free, data-parallel execution across all available CPU cores, replacing the need for external cluster distribution frameworks.
-- **Acoustic Math:** Handles physical reflections, material absorption coefficients, geometric spreading (Inverse Square Law), and temporal smearing.
-- **Data Export:** Serializes ray hit data (delays in seconds and pressure levels) into a clean JSON format (`ir_output.json`).
+- **Core Simulation:** Traces sound rays through a triangle mesh using Monte Carlo sampling.
+- **Multithreading:** Uses **Rayon** for data-parallel execution across all CPU cores.
+- **Materials:** `materials.json` is the single source for wall absorption. It is compiled into the binary, and every reflection damps each of its six frequency bands separately.
+- **Data Export:** Writes all ray hits to `ir_output.json`.
 
-### 2. Orchestration & DSP Engine (Python)
-- **Pipeline Management:** Orchestrates the Rust binary execution and manages memory ingestion.
-- **Signal Processing:** Uses **NumPy** and **SciPy** for lightning-fast Fast Fourier Transform (FFT) convolution (`scipy.signal.oaconvolve`).
-- **Audio Rendering:** Translates the raw physical delay data into a sample-accurate Impulse Response array, convolves it with dry `.wav` audio, normalizes the signal to prevent clipping, and exports the final "wet" reverberated audio.
+### 2. Orchestration & DSP (Python)
+- **Pipeline:** Converts the `.obj` room to `room_geometry.json`, runs the Rust binary and reads its hits.
+- **Impulse Response:** Combines the frequency bands and places every hit in 3D using head-related transfer functions (HRTFs), giving stereo output for headphones. The listener faces +x.
+- **Audio:** Mixes the dry WAV down to mono, resamples it if needed and convolves it with the impulse response (`scipy.signal.oaconvolve`).
 
-### 3. Debugging & Visualization
-- **Ray Path Plotting:** A dedicated **Matplotlib** visualizer parses `debug_paths.json` to draw room boundaries, speaker/mic constraints, and geometric ray bounces for visual verification of the physics math.
-
----
-
-## Goals
-- Physically accurate simulation of Early Reflections, Late Reverberation, and phase interference.
-- Maximal CPU utilization via highly optimized local multithreading.
-- Strict architectural decoupling of geometric simulation (Rust) from audio processing (Python).
-- **Phase 1:** 2D Acoustic Simulation (Completed).
-- **Phase 2:** Full 3D Volumetric Geometry Simulation (Planned).
+### 3. Visualization
+- A **Plotly** viewer draws the room, speaker, microphone and one ray path from `visualisation_data.json`.
 
 ---
 
-## Tech Stack
-- **Rust:** `rayon` (multithreading), `glam` (vector math), `serde` (JSON serialization).
-- **Python:** Orchestration and DSP.
-- **Python Libraries:** `numpy` (array mathematics), `scipy` (FFT convolution), `soundfile` (WAV I/O), `matplotlib` (visual debugging).
+## Usage
+
+```sh
+cd rust_service
+cargo build --release
+
+cd ../python_service
+uv run python-service --input my_dry_audio.wav --output reverb.wav
+uv run python -m python_service.visualizer
+```
+
+Without `--input`, the pipeline reads `python_service/data/test_dry_audio.wav`. If the Rust project is not the sibling folder, pass `--rust-dir` or set `RUST_SERVICE_DIR`.
+
+Speaker, microphone, ray count and `wall_material` are set in `rust_service/input_config.json`.
+
+Tests:
+
+```sh
+cd rust_service && cargo test
+cd python_service && uv run pytest
+```
+
+---
+
+## Output Format
+
+`ir_output.json` is the contract between Rust and Python:
+
+| Field | Meaning |
+|---|---|
+| `metadata.sample_rate` | Sample rate in Hz |
+| `metadata.rays_cast`, `metadata.rays_received` | Number of rays and of hits |
+| `metadata.wall_material` | Material name from the config |
+| `metadata.band_centers_hz` | Center frequency of each band |
+| `hits.delays_seconds` | Arrival time per hit |
+| `hits.pressures` | One pressure per band, per hit |
+| `hits.directions` | Unit vector from the microphone towards the sound, per hit |
 
 ---
 
 ## Project Structure
 ```text
 .
+├── merge_results.py            # Merges the results of several cluster nodes
+├── run_cluster.sh              # Runs the engine on all cluster nodes
 ├── python_service/
-│   ├── main.py             # Master orchestrator for the entire pipeline
-│   ├── rust_runner.py      # Python-to-Rust subprocess interface
-│   ├── test_rust_runner_manual.py      # Tests Rust binary JSON output.
-│   ├── convolution.py      # DSP core (builds IR and convolves audio)
-│   ├── test_dry_audio.wav      # Input audio source
-│   ├── wav_handler.py      # Audio file read/write and normalization
-│   └── visualizer.py       # Matplotlib graphical debugging tool
-└── rust_service/           # Rust physics engine workspace
-    ├── Cargo.toml
-    ├── input_config.json   # Engine parameters (bounces, mic radius, rays)
+│   ├── data/                   # Room model and HRTF measurements
+│   ├── src/python_service/
+│   │   ├── main.py             # Command line entry point and pipeline
+│   │   ├── obj_parser.py       # .obj -> room_geometry.json
+│   │   ├── rust_runner.py      # Runs the Rust binary
+│   │   ├── hrtf.py             # HRTF lookup by direction
+│   │   ├── convolution.py      # Impulse response and convolution
+│   │   ├── wav_handler.py      # WAV reading and writing
+│   │   ├── visualizer.py       # 3D ray path viewer
+│   │   └── paths.py            # Default file locations
+│   └── tests/
+└── rust_service/
+    ├── input_config.json       # Simulation parameters
+    ├── materials.json          # Absorption per material and band
     └── src/
-        ├── main.rs         # Engine setup, materials, and wall configuration
-        ├── simulation.rs   # Ray tracing loop and Rayon parallelization
-        ├── geometry.rs     # Intersection math and epsilons
-        └── export.rs       # JSON serialization structures
+        ├── main.rs             # Setup and room geometry
+        ├── simulation.rs       # Ray tracing loop
+        ├── geometry.rs         # Intersection math
+        ├── materials.rs        # Material lookup
+        └── export.rs           # JSON output
+```

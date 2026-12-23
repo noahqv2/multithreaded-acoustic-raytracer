@@ -1,5 +1,7 @@
 use glam::Vec3;
 
+use crate::materials::Bands;
+
 pub struct Ray {
     pub origin: Vec3,
     pub direction: Vec3,
@@ -9,7 +11,7 @@ pub struct Triangle {
     pub v0: Vec3,
     pub v1: Vec3,
     pub v2: Vec3,
-    pub absorption: f32,
+    pub absorption: Bands,
 }
 
 
